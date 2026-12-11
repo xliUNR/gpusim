@@ -79,11 +79,55 @@ These are single-run measurements on an NVIDIA GeForce RTX 3080 with CUDA 13.4. 
 | CPU to GPU Beta inverse, inverse phase | 20 variables, 256 samples, TRMM | 531.089 ms | 9.23648 ms | 57.50× |
 | CPU to GPU Beta inverse, total through output | 20 variables, 256 samples, TRMM | 673.987 ms | 119.197 ms | 5.65× |
 
-The full large run with binary input, TRMM, and GPU Beta inverse spent 12.927 s in Cholesky, 0.070 s generating normals, 3.154 s in TRMM, and 1.654 s in the inverse transform. It took 70.977 s through file output, including 50.569 s writing text. The paired CPU-versus-GPU inverse comparison used the small workload. The full-size inverse run used the GPU only.
+The earlier managed-factor run with binary input, TRMM, and GPU Beta inverse spent 12.927 s in Cholesky, 0.070 s generating normals, 3.154 s in TRMM, and 1.654 s in the inverse transform. It took 70.977 s through file output, including 50.569 s writing text. The paired CPU-versus-GPU inverse comparison used the small workload. The full-size inverse run used the GPU only.
+
+### Device-resident factor with TRMM
+
+The CLI loads the correlation file into CUDA managed memory. With `--trmm`, it then allocates a device buffer, copies the matrix to that buffer, and releases the managed input. The same FP64 cuSOLVER `cusolverDnDpotrf` call factors the matrix in place. cuBLAS `cublasDtrmm` reads the factor from that same device buffer. If the device allocation runs out of memory, the CLI uses the managed buffer. The profile reports the allocation and upload time separately from Cholesky.
+
+The paired runs used the large workload, binary input, seed 154224, `--trmm`, and `--gpu-inverse`. Each column is a single run on the RTX 3080.
+
+| Phase | Managed factor | Device factor |
+| --- | ---: | ---: |
+| Factor allocation and upload | Included in managed-memory behavior | 0.463 s |
+| Cholesky | 13.456 s | 7.324 s |
+| Cholesky including explicit upload | 13.456 s | 7.786 s |
+| TRMM | 3.332 s | 2.009 s |
+| Wall time before text output | 21.322 s | 14.160 s |
+| Wall time through text output | 71.529 s | 63.838 s |
+
+The explicit copy plus factorization reduced the measured Cholesky time by 42%. CuPy also calls FP64 cuSOLVER `potrf` and starts Cholesky with the input already on the device. In a separate four-way test, putting only the solver workspace in device memory left Cholesky at 13.12 s. Putting the matrix in device memory brought it to 7.33 s with either workspace allocation.
+
+### CuPy comparison
+
+CuPy 14.2.0 used FP64 CUDA arrays, `cupy.linalg.cholesky`, standard-normal draws, dense matrix multiplication, `cupyx.scipy.special.ndtr`, and `betaincinv`. For lower Cholesky factor `L` and an `n × d` normal sample array `Z`, the CuPy transform was `betaincinv(alpha, beta, ndtr(Z @ L.T))`. The large run used the matrix and Beta parameters below. The low-dimensional run used the leading 32-by-32 block and first 32 shape pairs from the large workload.
+
+| Workload | Metric | CuPy | gpusim with managed factor |
+| --- | --- | ---: | ---: |
+| 32 variables, 1,000,000 samples | Cholesky | 0.0002 s | 0.019 s |
+| 32 variables, 1,000,000 samples | Normal CDF and Beta inverse | 13.574 s | 1.353 s |
+| 32 variables, 1,000,000 samples | Summed compute phases | 13.59 s | 1.43 s |
+| 20,501 variables, 2,000 samples | Cholesky | 7.489 s | 13.009 s |
+| 20,501 variables, 2,000 samples | Normal CDF and Beta inverse | 13.556 s | 1.703 s |
+| 20,501 variables, 2,000 samples | Summed compute phases | 24.89 s | 18.00 s |
+
+These CuPy figures are medians of three low-dimensional runs and two high-dimensional runs after a small warm-up. The gpusim column is one earlier managed-factor run per workload. Summed phases exclude input setup, file output, and separately reported allocation. The newer device-factor Cholesky took 7.324 s before upload on the large workload.
+
+### Verify the device-factor change
+
+Build the managed-factor baseline from commit `d90b37d` and the device-factor version from this checkout. Run each executable with the same input and seed. With the two executables named `gpusim-managed` and `gpusim-device`, use:
+
+```sh
+./gpusim-managed corr20501.bin betar20501.csv 20501 2000 154224 managed.txt 1 1 --trmm --gpu-inverse
+./gpusim-device corr20501.bin betar20501.csv 20501 2000 154224 device.txt 1 1 --trmm --gpu-inverse
+sha256sum managed.txt device.txt
+```
+
+On PowerShell, use `Get-FileHash managed.txt, device.txt -Algorithm SHA256` for the hash check. The measured files were byte-identical and both had SHA-256 `1ecdb7384702b7002d251e8c7bff79ef9d0793818db2217c305cc3cde2593461`. The comparison counted 2,000 rows of 20,501 values and verified that all 41,002,000 saved values were finite and in `[0, 1]`. The two gpusim builds match at the CLI's text precision.
 
 ### Reproduce the runs
 
-Use the executable built from the same checkout for both sides of a comparison. Place the distribution files and the small correlation input in the working directory, or adjust the paths in the commands. To regenerate the large benchmark input, run this Python snippet. It writes the same symmetric, strictly diagonally dominant matrix, with a unit diagonal, 0.25 on the two adjacent diagonals, and zeros elsewhere. The text file is about 1.68 GB and its dense binary conversion is about 3.36 GB.
+For the input format, multiply, and inverse comparisons below, use the same executable for both runs. Place the distribution files and the small correlation input in the working directory, or adjust the paths in the commands. To regenerate the large benchmark input, run this Python snippet. It writes the same symmetric, strictly diagonally dominant matrix, with a unit diagonal, 0.25 on the two adjacent diagonals, and zeros elsewhere. The text file is about 1.68 GB and its dense binary conversion is about 3.36 GB.
 
 ```python
 d = 20501

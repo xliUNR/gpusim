@@ -419,6 +419,26 @@ float seqInvTime=0;
 else {
   GpuPhaseTimer timer;
 
+  bool deviceFactor = false;
+  double factorUploadTime = 0.0;
+  if (useTrmm) {
+    const auto uploadStart = ProfileClock::now();
+    const size_t factorBytes = corrSize * sizeof(double);
+    double* deviceMatrix = nullptr;
+    const cudaError_t allocStatus = cudaMalloc(&deviceMatrix, factorBytes);
+    if (allocStatus == cudaErrorMemoryAllocation) {
+      // Retain the managed-memory path when the factor does not fit in VRAM.
+      cudaGetLastError();
+    } else {
+      HANDLE_ERROR(allocStatus);
+      HANDLE_ERROR(cudaMemcpy(deviceMatrix, corrMatrix, factorBytes, cudaMemcpyHostToDevice));
+      HANDLE_ERROR(cudaFree(corrMatrix));
+      corrMatrix = deviceMatrix;
+      deviceFactor = true;
+    }
+    factorUploadTime = elapsedMs(uploadStart);
+  }
+
   timer.start();
   chol(corrMatrix, d, CUBLAS_FILL_MODE_UPPER);
   const float cholTime = timer.stop();
@@ -485,8 +505,16 @@ else {
 
   cout << "\nGPU run profile (" << d << " variables, " << n << " samples)\n"
        << "  Correlation input (wall): " << corrReadTime << " ms\n"
-       << "  Distribution input (wall): " << distReadTime << " ms\n"
-       << "  Cholesky (CUDA events): " << cholTime << " ms\n"
+       << "  Distribution input (wall): " << distReadTime << " ms\n";
+  if (useTrmm) {
+    if (deviceFactor) {
+      cout << "  Factor allocation + upload (wall): " << factorUploadTime << " ms\n";
+    } else {
+      cout << "  Factor allocation + upload (wall): " << factorUploadTime
+           << " ms (using managed memory after device allocation failed)\n";
+    }
+  }
+  cout << "  Cholesky (CUDA events): " << cholTime << " ms\n"
        << "  Clear unused factor triangle: ";
   if (useTrmm) {
     cout << "skipped\n";
