@@ -26,3 +26,20 @@ inverseflag is an integer. 0 to not run inverse transform, 1 to run inverse tran
 call goes like this: <br />
        gpusim ../test_corr_matrix_d=20501.txt ../betar20501.csv 20501 2000 154224 simOutputFile 0 0
 
+
+## Binary correlation input
+
+The correlation matrix argument to `gpusim` accepts the existing whitespace-separated text format or the binary format below. The CLI detects binary files by their header. The remaining arguments are the same for either format.
+
+Build and run the converter from the repository root with a C++11 compiler:
+
+```sh
+c++ -std=c++11 -O2 src/corr_to_binary.cpp -o corr_to_binary
+./corr_to_binary 20 test_corr_matrix_d=20.txt corr20.bin
+```
+
+On Windows, the converter can also be built in a Visual Studio Developer Command Prompt with `cl /EHsc /O2 src\corr_to_binary.cpp`.
+
+Use a new output filename. The converter expects exactly `d*d` numbers in row order and preserves that order in the binary file. The binary format is the eight ASCII bytes `NORTAC01`, a little-endian unsigned 32-bit dimension, and `d*d` little-endian IEEE 754 binary64 values. The loader checks that the stored dimension matches the CLI argument and that the payload has the expected byte count.
+
+To compare formats, use the same matrix, seed, and CLI options, then compare the `Correlation input (wall)` times in the GPU run profiles.

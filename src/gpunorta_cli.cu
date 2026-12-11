@@ -19,6 +19,7 @@
 #include <math.h>
 #include <random>
 #include "cudaFuncs.h"
+#include "correlation_io.h"
 #include "stats.hpp"
 #include "book.h"
 #include "boost/math/distributions/poisson.hpp"
@@ -41,14 +42,12 @@ struct distStruct
    };
 
 //////////////////////////// Function prototypes  /////////////////////////////
-//This function reads correlation matrix from file
-bool readFromFile(const char*, double*, int );
 //This function reads list of distributions from file
 bool readDistFile( const char*, distStruct*, int );
 //This function fills in upper part of matrix with zeros
 void fillZeros( double* inMat, int );
 //This function prints simulation matrix to file
-bool printMatToFile(char* , double* , int , int );
+bool printMatToFile(const char* , double* , int , int );
 //This function is the sequential version of the cholesky
 void seqChol( double*, int );
 //This function transposes input matrix
@@ -108,14 +107,13 @@ int main(int argc, char const *argv[])
       return EXIT_FAILURE;
     }
 
-    char corrFileName[60];
-    char distFileName[60];
-    char outputFName[60];
-    char userRes;
+    const char* corrFileName = argv[1];
+    const char* distFileName = argv[2];
+    const char* outputFName = argv[6];
     int d, n, seed, runType, invTransFlag;
     double* corrMatrix;
     double* simMatrix;
-    int corrSize, simSize;
+    size_t corrSize;
     distStruct dists;
 
     //control grid and block structure for inverse transform kernel call
@@ -123,34 +121,28 @@ int main(int argc, char const *argv[])
     //dim3 block(128);
 
 
-   //copy command line params for correlation and distribution files 
-   strcpy( corrFileName, argv[1] );
-   strcpy( distFileName, argv[2] );
+  d = atoi(argv[3]);
+  n = atoi(argv[4]);
+  seed = atoi(argv[5]);
+  runType = atoi(argv[7]);
+  invTransFlag = atoi(argv[8]);
 
-   //cout << endl << "correlations file name: " << corrFileName;
-   //cout << endl << "distributions file name: " << distFileName;
+  if (d <= 0 || n <= 0 || n > INT_MAX / d) {
+    cerr << "d and n must be positive, and d*n must fit in an int" << endl;
+    return EXIT_FAILURE;
+  }
+  try {
+    corrSize = correlation_io::valueCount(d);
+  } catch (const std::exception& error) {
+    cerr << error.what() << endl;
+    return EXIT_FAILURE;
+  }
+  const int simSize = n * d;
 
-   d = atoi( argv[3] );
-   n = atoi( argv[4] );
-   seed = atoi( argv[5] );
-   //copy name of output file name for simulation matrix
-   strcpy( outputFName, argv[6] );
-
-   runType = atoi( argv[7] );
-   invTransFlag = atoi( argv[8] );
-
-         
-   //set sizes for correlation matrix and simulation matrix
-   corrSize = d*d;
-   simSize = n*d;
-
-  //meat of program goes here
-    //first allocate memory for arrays and struct
-  cudaMallocManaged( &corrMatrix, corrSize*sizeof(double) );
-  cudaMallocManaged( &simMatrix, simSize*sizeof(double) );
-  cudaMallocManaged( &( dists.distKey ), d*sizeof(int) );
-  cudaMallocManaged( &( dists.params ), d*sizeof(float*) );
-
+  HANDLE_ERROR(cudaMallocManaged(&corrMatrix, corrSize * sizeof(double)));
+  HANDLE_ERROR(cudaMallocManaged(&simMatrix, size_t(simSize) * sizeof(double)));
+  HANDLE_ERROR(cudaMallocManaged(&dists.distKey, size_t(d) * sizeof(int)));
+  HANDLE_ERROR(cudaMallocManaged(&dists.params, size_t(d) * sizeof(float*)));
 
                     //Read in correlation matrix 
 ///////////////////////////////////////////////////////////////////////////////
@@ -158,8 +150,15 @@ int main(int argc, char const *argv[])
   const auto corrReadStart = ProfileClock::now();
 
   //Read in correlation matrix from file
-  if( !readFromFile( corrFileName, corrMatrix, corrSize ) ){
-    cout << endl << "Error opening correlation matrix file! ";
+  try {
+    correlation_io::load(corrFileName, corrMatrix, d);
+  } catch (const std::exception& error) {
+    cerr << corrFileName << ": " << error.what() << endl;
+    cudaFree(corrMatrix);
+    cudaFree(simMatrix);
+    cudaFree(dists.distKey);
+    cudaFree(dists.params);
+    return EXIT_FAILURE;
   }
 
   //End Timing
@@ -432,26 +431,6 @@ else {
 }
 
 /////////////////// Function Implementation ///////////////////////////////////
-bool readFromFile( const char* fileName, double* output, int size ){
-   ifstream source;
-   source.open( fileName, fstream::in );
-
-   if( source ){
-      for( int i = 0; i < size; i++ )
-         {
-            source >> output[i];
-         }
-       source.close();  
-       return true;
-     }
-
-   else{
-     source.close();   
-     return false;
-     }
-
-}
-
 bool readDistFile(const char* fileName, distStruct* dists, int numDists ){
    ifstream source;
    char distName[20];
@@ -587,7 +566,7 @@ void fillZeros( double* inMat, int dim ){
   }
 }
 
-bool printMatToFile(char* outFileName, double* inMat, int rows, int cols ){
+bool printMatToFile(const char* outFileName, double* inMat, int rows, int cols ){
   ofstream fout;
   fout.open( outFileName, ofstream::out );
   //loop over all values of matrix and write them to file
