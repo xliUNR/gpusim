@@ -13,6 +13,7 @@ void chol(double* , int , cublasFillMode_t );
 void normGen( double*, size_t, double, double, int );
 
 void matMult( double*, double*, double*, int, int, int );
+void triangularMult(const double* samples, const double* factor, double* output, int d, int n);
 
 __global__ void testFunc( double*, int );
 

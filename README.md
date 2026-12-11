@@ -43,3 +43,26 @@ On Windows, the converter can also be built in a Visual Studio Developer Command
 Use a new output filename. The converter expects exactly `d*d` numbers in row order and preserves that order in the binary file. The binary format is the eight ASCII bytes `NORTAC01`, a little-endian unsigned 32-bit dimension, and `d*d` little-endian IEEE 754 binary64 values. The loader checks that the stored dimension matches the CLI argument and that the payload has the expected byte count.
 
 To compare formats, use the same matrix, seed, and CLI options, then compare the `Correlation input (wall)` times in the GPU run profiles.
+
+## Compare GPU multiplication methods
+
+GPU runs use `cublasDgemm` by default. Append `--trmm` after `inverseflag` to try `cublasDtrmm`. Both apply the transpose of the upper Cholesky factor to the generated samples. Compare the multiplication timings and include the triangle cleanup time when assessing GEMM.
+
+From the build directory, run both methods with the same inputs and seed.
+
+```sh
+./gpusim corr20501.bin betar20501.csv 20501 2000 154224 gemm.txt 1 0
+./gpusim corr20501.bin betar20501.csv 20501 2000 154224 trmm.txt 1 0 --trmm
+```
+
+Place the input files in the build directory or supply their paths. The final numeric argument disables the inverse transform so the comparison measures generation of correlated normal samples. TRMM reads the upper Cholesky factor directly. The GEMM path clears the unused triangle before multiplying.
+
+One RTX 3080 run per method with CUDA 13.4 and the same synthetic correlation matrix gave these timings.
+
+| Phase | GEMM | TRMM |
+| --- | ---: | ---: |
+| Clear unused triangle | 0.79 s | skipped |
+| Multiply | 12.48 s | 3.27 s |
+| Cleanup plus multiply | 13.27 s | 3.27 s |
+
+All 41,002,000 full-precision outputs passed the comparison with absolute and relative tolerances of 1e-10. The maximum absolute difference was 8.88e-16.

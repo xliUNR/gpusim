@@ -101,9 +101,9 @@ private:
 int main(int argc, char const *argv[])
 {
     const auto runStart = ProfileClock::now();
-    if (argc != 9) {
+    if (argc != 9 && argc != 10) {
       cerr << "Usage: " << argv[0]
-           << " <correlation file> <distributions file> d n seed <output file> runtype inverseflag" << endl;
+           << " <correlation file> <distributions file> d n seed <output file> runtype inverseflag [--trmm]" << endl;
       return EXIT_FAILURE;
     }
 
@@ -135,6 +135,11 @@ int main(int argc, char const *argv[])
     corrSize = correlation_io::valueCount(d);
   } catch (const std::exception& error) {
     cerr << error.what() << endl;
+    return EXIT_FAILURE;
+  }
+  const bool useTrmm = argc == 10 && strcmp(argv[9], "--trmm") == 0;
+  if (argc == 10 && (!useTrmm || runType == SEQUENTIAL)) {
+    cerr << "--trmm is only available for GPU runs" << endl;
     return EXIT_FAILURE;
   }
   const int simSize = n * d;
@@ -364,11 +369,13 @@ else {
   chol(corrMatrix, d, CUBLAS_FILL_MODE_UPPER);
   const float cholTime = timer.stop();
 
-  const auto prepStart = ProfileClock::now();
-  // cuSOLVER writes the upper column-major triangle. Clear the opposite
-  // triangle before passing the factor to dense GEMM.
-  fillZeros(corrMatrix, d);
-  const double prepTime = elapsedMs(prepStart);
+  double prepTime = 0.0;
+  if (!useTrmm) {
+    const auto prepStart = ProfileClock::now();
+    // Dense GEMM reads both triangles. TRMM reads only the upper factor.
+    fillZeros(corrMatrix, d);
+    prepTime = elapsedMs(prepStart);
+  }
 
   timer.start();
   normGen(simMatrix, simSize, 0.0, 1.0, seed);
@@ -380,7 +387,11 @@ else {
   const double allocTime = elapsedMs(allocStart);
 
   timer.start();
-  matMult(simMatrix, corrMatrix, correlatedMatrix, d, n, d);
+  if (useTrmm) {
+    triangularMult(simMatrix, corrMatrix, correlatedMatrix, d, n);
+  } else {
+    matMult(simMatrix, corrMatrix, correlatedMatrix, d, n, d);
+  }
   const float multTime = timer.stop();
   HANDLE_ERROR(cudaFree(simMatrix));
   simMatrix = correlatedMatrix;
@@ -401,10 +412,17 @@ else {
        << "  Correlation input (wall): " << corrReadTime << " ms\n"
        << "  Distribution input (wall): " << distReadTime << " ms\n"
        << "  Cholesky (CUDA events): " << cholTime << " ms\n"
-       << "  Clear unused factor triangle (wall): " << prepTime << " ms\n"
+       << "  Clear unused factor triangle: ";
+  if (useTrmm) {
+    cout << "skipped\n";
+  } else {
+    cout << prepTime << " ms (wall)\n";
+  }
+  cout
        << "  Normal generation (CUDA events): " << randTime << " ms\n"
-       << "  GEMM output allocation (wall): " << allocTime << " ms\n"
-       << "  cublasDgemm phase (CUDA events): " << multTime << " ms\n";
+       << "  Multiply output allocation (wall): " << allocTime << " ms\n"
+       << "  " << (useTrmm ? "cublasDtrmm" : "cublasDgemm")
+       << " phase (CUDA events): " << multTime << " ms\n";
   if (invTransFlag == RUNINVERSE) {
     cout << "  Inverse transform (CPU wall): " << invTime << " ms\n";
   } else {

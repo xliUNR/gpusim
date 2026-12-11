@@ -164,6 +164,26 @@ void matMult( double* matA, double* matB, double* outMat, int m, int n, int k ){
 }
 
 
+void triangularMult(const double* samples, const double* factor, double* output, int d, int n) {
+  cublasHandle_t handle;
+  const auto createStatus = cublasCreate(&handle);
+  if (createStatus != CUBLAS_STATUS_SUCCESS) {
+    fprintf(stderr, "cublasCreate failed (%d)\n", int(createStatus));
+    exit(EXIT_FAILURE);
+  }
+
+  const double alpha = 1.0;
+  // POTRF stores U in the upper triangle. The samples are the columns of Z.
+  const auto multiplyStatus = cublasDtrmm(handle, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_UPPER,
+                                        CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT, d, n,
+                                        &alpha, factor, d, samples, d, output, d);
+  const auto destroyStatus = cublasDestroy(handle);
+  if (multiplyStatus != CUBLAS_STATUS_SUCCESS || destroyStatus != CUBLAS_STATUS_SUCCESS) {
+    fprintf(stderr, "TRMM failed (multiply=%d, destroy=%d)\n", int(multiplyStatus), int(destroyStatus));
+    exit(EXIT_FAILURE);
+  }
+}
+
 //function for testing calling stat library from kernel
 __global__ void testFunc( double* inMat, int cols ){
   //int bidx, tid;
