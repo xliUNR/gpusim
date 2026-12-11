@@ -67,7 +67,17 @@ void chol(double* inMat, int dim, cublasFillMode_t uplo ){
   
    assert( status == CUSOLVER_STATUS_SUCCESS );  
 
-  printf("\n Dev Info for cholesky: %d", *devInfo);
+   const cudaError_t cholSync = cudaStreamSynchronize(0);
+   if (cholSync != cudaSuccess) {
+      fprintf(stderr, "Cholesky synchronization failed: %s\n", cudaGetErrorString(cholSync));
+      exit(EXIT_FAILURE);
+   }
+   if (*devInfo != 0) {
+      fprintf(stderr, "Cholesky factorization failed (info=%d)\n", *devInfo);
+      exit(EXIT_FAILURE);
+   }
+   cudaFree(devInfo);
+   cudaFree(workPtr);
   
   if(TESTFLAG){
     //print final results for checking
@@ -141,7 +151,7 @@ void matMult( double* matA, double* matB, double* outMat, int m, int n, int k ){
   assert( status == CUBLAS_STATUS_SUCCESS );
 
   status = cublasDgemm( myHandle, transa, transb, m, n, k, &one, matB,
-                                            m, matA, k, &zero, outMat, m );
+                                            k, matA, k, &zero, outMat, m );
 
   /*if( status == CUBLAS_STATUS_SUCCESS ){
     printf(" \n matrix mult success! \n");

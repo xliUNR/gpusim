@@ -1,0 +1,80 @@
+# =============================================================================
+# NORTA Profiler Makefile
+# =============================================================================
+
+# Compiler and flags
+NVCC := nvcc
+CXX := g++
+
+# Include directories
+INCLUDES := -Iinclude
+
+# GPU architecture (adjust for your GPU)
+ARCH := -arch=sm_80  # sm_75, sm_80, sm_86, etc.
+
+# Optimization flags
+OPT_FLAGS := -O3 -lineinfo
+
+# Debug flags (uncomment for debugging)
+# DEBUG_FLAGS := -G -g -Xptxas="-v"
+
+# Libraries
+LIBS := -lcusolver -lcublas -lcurand
+
+# Source files
+SRC := src/gpunorta_profiler.cu
+OBJ := $(SRC:.cu=.o)
+EXE := norta_profiler
+
+# Default target
+all: $(EXE)
+
+# Compile object file (single source, so just compile directly)
+$(EXE): $(SRC)
+	$(NVCC) $< $(INCLUDES) $(ARCH) $(OPT_FLAGS) $(LIBS) -o $@
+
+# Alternative: If you want to use the original source and just add timing
+# Uncomment these lines if using profiler_wrapper.cu instead
+# PROFILER_SRC := src/profiler_wrapper.cu
+# PROFILER_OBJ := $(PROFILER_SRC:.cu=.o)
+# $(EXE): $(PROFILER_OBJ)
+# 	$(NVCC) $^ $(INCLUDES) $(ARCH) $(OPT_FLAGS) $(LIBS) -o $@
+
+# Clean build artifacts
+clean:
+	rm -f $(EXE) *.o
+
+# Run profiler with d=20 (default)
+run-20: $(EXE)
+	./norta_profiler
+
+# Run profiler with custom dimension
+run-%: $(EXE)
+	@echo "Running with d=$*"
+	./norta_profiler $*
+
+# Help target
+help:
+	@echo "NORTA Profiler Makefile"
+	@echo ""
+	@echo "Targets:"
+	@echo "  all          - Build profiler executable (default)"
+	@echo "  clean        - Remove build artifacts"
+	@echo "  run-20       - Run profiler with d=20"
+	@echo "  run-100      - Run profiler with d=100"
+	@echo "  run-20501    - Run profiler with d=20501"
+	@echo "  help         - Show this help message"
+	@echo ""
+	@echo "Usage: make [target]"
+	@echo "  Example: make run-20501"
+
+# Phony targets
+.PHONY: all clean help run-20 run-%
+
+# =============================================================================
+# Instructions for Use:
+# =============================================================================
+# 1. Compile: make
+# 2. Run default (d=20): make run-20
+# 3. Run with specific dimension: make run-20501
+# 4. Clean build: make clean
