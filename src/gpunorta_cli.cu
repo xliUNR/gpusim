@@ -6,6 +6,7 @@
 
 /////////////////////////////  Includes  //////////////////////////////////////
 #include <cstdlib>
+#include <chrono>
 #include <fstream>
 #include <cstdio>
 #include <iostream>
@@ -62,9 +63,51 @@ void seqInvTransform( double* , int* , float** , int , int );
 double seqInvTransformHelper( double, int, float* );
 
 
+using ProfileClock = chrono::steady_clock;
+
+static double elapsedMs(ProfileClock::time_point start) {
+  return chrono::duration<double, milli>(ProfileClock::now() - start).count();
+}
+
+// The CUDA library handles in this CLI submit work to the default stream.
+class GpuPhaseTimer {
+public:
+  GpuPhaseTimer() {
+    HANDLE_ERROR(cudaEventCreate(&startEvent));
+    HANDLE_ERROR(cudaEventCreate(&endEvent));
+  }
+
+  ~GpuPhaseTimer() {
+    HANDLE_ERROR(cudaEventDestroy(startEvent));
+    HANDLE_ERROR(cudaEventDestroy(endEvent));
+  }
+
+  void start() {
+    HANDLE_ERROR(cudaEventRecord(startEvent, 0));
+  }
+
+  float stop() {
+    HANDLE_ERROR(cudaEventRecord(endEvent, 0));
+    HANDLE_ERROR(cudaEventSynchronize(endEvent));
+    float ms;
+    HANDLE_ERROR(cudaEventElapsedTime(&ms, startEvent, endEvent));
+    return ms;
+  }
+
+private:
+  cudaEvent_t startEvent;
+  cudaEvent_t endEvent;
+};
 /////////////////////////// Main Loop  ////////////////////////////////////////
 int main(int argc, char const *argv[])
 {
+    const auto runStart = ProfileClock::now();
+    if (argc != 9) {
+      cerr << "Usage: " << argv[0]
+           << " <correlation file> <distributions file> d n seed <output file> runtype inverseflag" << endl;
+      return EXIT_FAILURE;
+    }
+
     char corrFileName[60];
     char distFileName[60];
     char outputFName[60];
@@ -112,10 +155,7 @@ int main(int argc, char const *argv[])
                     //Read in correlation matrix 
 ///////////////////////////////////////////////////////////////////////////////
    //start timing for correlation matrix read
-  cudaEvent_t corrReadStart, corrReadEnd;
-  cudaEventCreate( &corrReadStart );
-  cudaEventCreate( &corrReadEnd );
-  cudaEventRecord( corrReadStart, 0 );  
+  const auto corrReadStart = ProfileClock::now();
 
   //Read in correlation matrix from file
   if( !readFromFile( corrFileName, corrMatrix, corrSize ) ){
@@ -123,10 +163,7 @@ int main(int argc, char const *argv[])
   }
 
   //End Timing
-  cudaEventRecord( corrReadEnd, 0 );
-  cudaEventSynchronize( corrReadEnd );
-  float corrReadTime;
-  cudaEventElapsedTime( &corrReadTime, corrReadStart, corrReadEnd );
+  const double corrReadTime = elapsedMs(corrReadStart);
   cout << endl << "Reading correlation file timing: ";
   cout << corrReadTime << " ms." << endl;
 ///////////////////////////////////////////////////////////////////////////////
@@ -135,10 +172,7 @@ int main(int argc, char const *argv[])
                     //Read in distribution file
 ///////////////////////////////////////////////////////////////////////////////
   //start timing for correlation matrix read
-  cudaEvent_t distReadStart, distReadEnd;
-  cudaEventCreate( &distReadStart );
-  cudaEventCreate( &distReadEnd );
-  cudaEventRecord( distReadStart, 0 );
+  const auto distReadStart = ProfileClock::now();
 
   //read in distributions from file
   if( !readDistFile( distFileName, &dists, d ) ){
@@ -146,10 +180,7 @@ int main(int argc, char const *argv[])
   }
 
   //End Timing
-  cudaEventRecord( distReadEnd, 0 );
-  cudaEventSynchronize( distReadEnd );
-  float distReadTime;
-  cudaEventElapsedTime( &distReadTime, distReadStart, distReadEnd );
+  const double distReadTime = elapsedMs(distReadStart);
   cout << endl << "Reading distributions file timing: " ;
   cout << distReadTime << " ms." << endl;
 ///////////////////////////////////////////////////////////////////////////////
@@ -327,145 +358,62 @@ float seqInvTime=0;
   } 
 }
 
-else{
-////////////////////// Begin GPU program  /////////////////////////////////////
-                    //GPU Cholesky decomposition
-///////////////////////////////////////////////////////////////////////////////
-  cudaEvent_t cholStart, cholEnd;
-  cudaEventCreate( &cholStart ); 
-  cudaEventCreate( &cholEnd );
-  cudaEventRecord( cholStart, 0 ); 
-  //Cholesky decomp of correlation matrix
-  chol( corrMatrix, d, CUBLAS_FILL_MODE_UPPER );
-  //fill array with zeros
-  fillZeros( corrMatrix, d );
-  cout << endl << "GPU Cholesky decomposition complete!";
+else {
+  GpuPhaseTimer timer;
 
-  cudaEventRecord( cholEnd, 0);
-  cudaEventSynchronize( cholEnd );
-  float cholTime;
-  cudaEventElapsedTime( &cholTime, cholStart, cholEnd );
-  cout << endl << "GPU Cholesky decomposition timing: " ;
-  cout << cholTime << " ms." << endl;
+  timer.start();
+  chol(corrMatrix, d, CUBLAS_FILL_MODE_UPPER);
+  const float cholTime = timer.stop();
 
-  cout << endl << "GPU Cholesky decomposition complete!";
+  const auto prepStart = ProfileClock::now();
+  // cuSOLVER writes the upper column-major triangle. Clear the opposite
+  // triangle before passing the factor to dense GEMM.
+  fillZeros(corrMatrix, d);
+  const double prepTime = elapsedMs(prepStart);
 
+  timer.start();
+  normGen(simMatrix, simSize, 0.0, 1.0, seed);
+  const float randTime = timer.stop();
 
-/*//check results
-for(int i = 0; i < d; i++){
-  for(int j = 0; j < d; j++){
-    if( seqCorrMat[i*d+j] != corrMatrix[i*d+j ] ){
-      cout << "Element: " << i*d+j << "does not match" ;
-      cout << "seq: " << seqCorrMat[i*d+j] << ' ' ;
-      cout << "GPU: " << corrMatrix[i*d+j] << endl;
-    }
-  }
-}*/
-///////////////////////////////////////////////////////////////////////////////
+  const auto allocStart = ProfileClock::now();
+  double* correlatedMatrix = nullptr;
+  HANDLE_ERROR(cudaMallocManaged(&correlatedMatrix, simSize * sizeof(double)));
+  const double allocTime = elapsedMs(allocStart);
 
+  timer.start();
+  matMult(simMatrix, corrMatrix, correlatedMatrix, d, n, d);
+  const float multTime = timer.stop();
+  HANDLE_ERROR(cudaFree(simMatrix));
+  simMatrix = correlatedMatrix;
 
-                    //GPU random normal generation
-///////////////////////////////////////////////////////////////////////////////
-  cudaEvent_t randStart, randEnd;
-  cudaEventCreate( &randStart ); 
-  cudaEventCreate( &randEnd );
-  cudaEventRecord( randStart, 0 );  
-
-  //generate i.i.d random variable matrix
-  //int time1 = time(NULL);
-  normGen( simMatrix, simSize, 0.0, 1.0, seed );
-  cudaDeviceSynchronize();
-  cout << endl << "GPU Normal generation complete!";
-
-  cudaEventRecord( randEnd, 0);
-  cudaEventSynchronize( randEnd );
-  float randTime;
-  cudaEventElapsedTime( &randTime, randStart, randEnd );
-  cout << endl << "GPU Random normal generation timing: ";
-  cout << randTime << " ms." << endl;
-///////////////////////////////////////////////////////////////////////////////
-
-
-                    //GPU Matrix multiplication
-///////////////////////////////////////////////////////////////////////////////
-  cudaEvent_t multStart, multEnd;
-  cudaEventCreate( &multStart );
-  cudaEventCreate( &multEnd );
-  cudaEventRecord( multStart, 0 );  
-
-  //multiply cholesky decomp w/ random var matrix to get correlated
-  //random var
-  matMult( simMatrix, corrMatrix, simMatrix, d, n, d );
-  cudaDeviceSynchronize();
-  cout << endl << "GPU Matrix multiplication complete!";
-  cudaEventRecord( multEnd, 0);
-  cudaEventSynchronize( multEnd );
-  float multTime;
-  cudaEventElapsedTime( &multTime, multStart, multEnd );
-  cout << endl << "GPU Matrix multiplication timing: ";
-  cout << multTime << " ms." << endl;
-///////////////////////////////////////////////////////////////////////////////
-
-float invTime =0;
-                    //GPU Inverse transformation 
-///////////////////////////////////////////////////////////////////////////////
-  if( invTransFlag == RUNINVERSE ){  
-    cudaEvent_t invStart, invEnd;
-    cudaEventCreate( &invStart );
-    cudaEventCreate( &invEnd );
-    cudaEventRecord( invStart, 0 );
-
-    //perform inverse probability transformation
-    //invTransform<<<grid,block>>>( simMatrix, dists.distKey, dists.params, d, n );
-    //HANDLE_ERROR( cudaPeekAtLastError() );
-    //HANDLE_ERROR( cudaDeviceSynchronize() );
-
-    //perform inverse step on CPU 
-    seqInvTransform( simMatrix, dists.distKey, dists.params, d, n );
-
-    cout << endl << "GPU Inverse transformation complete!";
-    cudaEventRecord( invEnd, 0 );
-    cudaEventSynchronize( invEnd );
-    
-    cudaEventElapsedTime( &invTime, invStart, invEnd );
-    cout << endl << "GPU Inverse transformation timing: ";
-    cout << invTime << " ms." << endl;  
-  }  
-///////////////////////////////////////////////////////////////////////////////
-
-
-                //Printing resulting simulation matrix to file
-///////////////////////////////////////////////////////////////////////////////
-  cudaEvent_t outStart, outEnd;
-  cudaEventCreate( &outStart );
-  cudaEventCreate( &outEnd );
-  cudaEventRecord( outStart, 0 );
-
-  if( printMatToFile( outputFName, simMatrix, n, d ) == true ){
-    cout << endl << "Printing matrix to file success!";
-  }
-  else{
-    cout << endl << "Error printing sim matrix to file";
+  double invTime = 0.0;
+  if (invTransFlag == RUNINVERSE) {
+    const auto invStart = ProfileClock::now();
+    seqInvTransform(simMatrix, dists.distKey, dists.params, d, n);
+    invTime = elapsedMs(invStart);
   }
 
-  cudaEventRecord( outEnd, 0 );
-  cudaEventSynchronize( outEnd );
-  float outTime;
-  cudaEventElapsedTime( &outTime, outStart, outEnd );
-  cout << endl << "Printing final matrix to file timing: ";
-  cout << outTime << " ms." << endl;
-///////////////////////////////////////////////////////////////////////////////
+  const auto outStart = ProfileClock::now();
+  const bool wroteOutput = printMatToFile(outputFName, simMatrix, n, d);
+  const double outTime = elapsedMs(outStart);
+  cout << (wroteOutput ? "Printing matrix to file success!" : "Error printing sim matrix to file") << endl;
 
-  //print total timing
-  cout << endl << endl << "The GPU took: ";
-  cout << corrReadTime+distReadTime+cholTime+randTime+multTime+invTime+outTime;
-  cout << " milliseconds to run." << endl << endl;
-
-  if( !(invTransFlag == RUNINVERSE ) ){
-    cout << "No inverse transformation was performed!" << endl << endl;
-  } 
+  cout << "\nGPU run profile (" << d << " variables, " << n << " samples)\n"
+       << "  Correlation input (wall): " << corrReadTime << " ms\n"
+       << "  Distribution input (wall): " << distReadTime << " ms\n"
+       << "  Cholesky (CUDA events): " << cholTime << " ms\n"
+       << "  Clear unused factor triangle (wall): " << prepTime << " ms\n"
+       << "  Normal generation (CUDA events): " << randTime << " ms\n"
+       << "  GEMM output allocation (wall): " << allocTime << " ms\n"
+       << "  cublasDgemm phase (CUDA events): " << multTime << " ms\n";
+  if (invTransFlag == RUNINVERSE) {
+    cout << "  Inverse transform (CPU wall): " << invTime << " ms\n";
+  } else {
+    cout << "  Inverse transform: skipped\n";
+  }
+  cout << "  Output file (wall): " << outTime << " ms\n"
+       << "  Total through output (wall): " << elapsedMs(runStart) << " ms" << endl;
 }
-
 
                     //Free memory for end of program
 ///////////////////////////////////////////////////////////////////////////////
