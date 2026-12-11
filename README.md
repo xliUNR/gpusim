@@ -57,12 +57,69 @@ From the build directory, run both methods with the same inputs and seed.
 
 Place the input files in the build directory or supply their paths. The final numeric argument disables the inverse transform so the comparison measures generation of correlated normal samples. TRMM reads the upper Cholesky factor directly. The GEMM path clears the unused triangle before multiplying.
 
-One RTX 3080 run per method with CUDA 13.4 and the same synthetic correlation matrix gave these timings.
+## GPU Beta inverse transform
 
-| Phase | GEMM | TRMM |
-| --- | ---: | ---: |
-| Clear unused triangle | 0.79 s | skipped |
-| Multiply | 12.48 s | 3.27 s |
-| Cleanup plus multiply | 13.27 s | 3.27 s |
+With a GPU run and `inverseflag=1`, append `--gpu-inverse` after the positional arguments to apply the Beta inverse transform on the GPU. Every variable must have a `beta alpha beta` entry with positive, finite shape parameters. You can combine this option with `--trmm`. Omitting `--gpu-inverse` uses the CPU inverse transform when enabled.
 
-All 41,002,000 full-precision outputs passed the comparison with absolute and relative tolerances of 1e-10. The maximum absolute difference was 8.88e-16.
+```sh
+./gpusim corr20501.bin betar20501.csv 20501 2000 154224 samples.txt 1 1 --trmm --gpu-inverse
+```
+
+The kernel maps each correlated normal through CUDA's double-precision normal CDF and a Beta quantile evaluated with a bracketed numerical solve. It updates the sample buffer in place. The profile reports the GPU inverse phase with CUDA events.
+## Benchmarks and validation
+
+These are single-run measurements on an NVIDIA GeForce RTX 3080 with CUDA 13.4. Each row compares two runs of the same workload. The large tests used 20,501 variables, 2,000 samples, seed 154224, and the synthetic correlation matrix described below. CUDA phases use CUDA events and input, output, and CPU inverse timings use wall-clock time. Speedups use the unrounded timings.
+
+| Change and timing scope | Workload | Before | After | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| Text to binary, correlation input | Large, GEMM, inverse off | 234.648 s | 2.13775 s | 109.76× |
+| Text to binary, total through output | Large, GEMM, inverse off | 314.304 s | 81.964 s | 3.83× |
+| GEMM to TRMM, multiply phase | Large, binary input, inverse off | 12.483 s | 3.268 s | 3.82× |
+| GEMM to TRMM, triangle cleanup plus multiply | Large, binary input, inverse off | 13.2713 s | 3.268 s | 4.06× |
+| CPU to GPU Beta inverse, inverse phase | 20 variables, 256 samples, TRMM | 531.089 ms | 9.23648 ms | 57.50× |
+| CPU to GPU Beta inverse, total through output | 20 variables, 256 samples, TRMM | 673.987 ms | 119.197 ms | 5.65× |
+
+The full large run with binary input, TRMM, and GPU Beta inverse spent 12.927 s in Cholesky, 0.070 s generating normals, 3.154 s in TRMM, and 1.654 s in the inverse transform. It took 70.977 s through file output, including 50.569 s writing text. The paired CPU-versus-GPU inverse comparison used the small workload. The full-size inverse run used the GPU only.
+
+### Reproduce the runs
+
+Use the executable built from the same checkout for both sides of a comparison. Place the distribution files and the small correlation input in the working directory, or adjust the paths in the commands. To regenerate the large benchmark input, run this Python snippet. It writes the same symmetric, strictly diagonally dominant matrix, with a unit diagonal, 0.25 on the two adjacent diagonals, and zeros elsewhere. The text file is about 1.68 GB and its dense binary conversion is about 3.36 GB.
+
+```python
+d = 20501
+zero, diagonal, adjacent = b"0   ", b"1   ", b".25 "
+row = bytearray(zero * d + b"\n")
+with open("corr20501.txt", "wb") as out:
+    for i in range(d):
+        entries = [(i, diagonal)]
+        if i:
+            entries.append((i - 1, adjacent))
+        if i + 1 < d:
+            entries.append((i + 1, adjacent))
+        for j, token in entries:
+            row[4*j:4*j+4] = token
+        out.write(row)
+        for j, _ in entries:
+            row[4*j:4*j+4] = zero
+```
+
+```sh
+./corr_to_binary 20501 corr20501.txt corr20501.bin
+./gpusim corr20501.txt betar20501.csv 20501 2000 154224 samples-text.txt 1 0
+./gpusim corr20501.bin betar20501.csv 20501 2000 154224 samples-bin.txt 1 0
+./gpusim corr20501.bin betar20501.csv 20501 2000 154224 samples-trmm.txt 1 0 --trmm
+
+./gpusim test_corr_matrix_d=20.txt betar20.csv 20 256 154224 beta-cpu.txt 1 1 --trmm
+./gpusim test_corr_matrix_d=20.txt betar20.csv 20 256 154224 beta-gpu.txt 1 1 --trmm --gpu-inverse
+./gpusim corr20501.bin betar20501.csv 20501 2000 154224 beta-gpu-full.txt 1 1 --trmm --gpu-inverse
+```
+
+The one-time text-to-binary conversion took 89.43 s in the measured run. Run the CLI commands sequentially and retain the printed profiles. Compare the correlation-input line for the input formats, the multiplication and triangle-cleanup lines for GEMM versus TRMM, and the inverse-transform line for the two Beta paths.
+
+### Numerical checks and evidence
+
+- **GEMM correctness.** For a 20-variable, 256-sample run, the saved GPU result agreed with a CPU Cholesky multiply to a maximum absolute error of 1.05e-5. The reference reused the same GPU normal samples, obtained from a same-seed identity-matrix run.
+- **Text versus binary input.** Compare the two output files byte for byte, or compute both SHA-256 hashes. The measured run produced identical files. The shared SHA-256 was `7DECDDF61760A024C52D368729613560E400E1A112B6B49E752B719B8A3FAE5C`.
+- **GEMM versus TRMM.** Capture the two output buffers as doubles before text formatting for the numerical comparison. The benchmark used a test build that wrote the raw double buffers. For each pair `a, b`, check `abs(a - b) <= 1e-10 + 1e-10 * max(abs(a), abs(b))`. All 41,002,000 pairs passed. The maximum absolute difference was 8.88e-16.
+- **CPU versus GPU Beta inverse.** The 5,120 saved values in the small CLI run were identical. A separate full-precision kernel check compared all 25 shape pairs in `betar20501.csv` against Boost.Math's CPU Beta quantile at normal inputs of −9, −8, −7, −6, −5, −4, −2, −1, −0.1, 0, 0.1, 1, 2, 4, 5, 6, 7, 8, and 9. Use `ibeta_inv` for the lower tail and `ibetac_inv` for the upper tail with the smaller Gaussian tail probability. All 475 checks passed at an absolute tolerance of 1e-10. The maximum absolute error was 3.99e-14.
+- **Full-size GPU Beta run.** Check that the output has 2,000 rows of 20,501 finite values in [0, 1]. All 41,002,000 values passed.
