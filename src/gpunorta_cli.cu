@@ -7,6 +7,9 @@
 /////////////////////////////  Includes  //////////////////////////////////////
 #include <cstdlib>
 #include <chrono>
+#include <cmath>
+#include <string>
+#include <vector>
 #include <fstream>
 #include <cstdio>
 #include <iostream>
@@ -97,13 +100,34 @@ private:
   cudaEvent_t startEvent;
   cudaEvent_t endEvent;
 };
+static vector<double3> readBetaShapes(const char* path, int d) {
+  ifstream input(path);
+  if (!input) {
+    throw runtime_error("Cannot open distribution file");
+  }
+  vector<double3> shapes(d);
+  string name;
+  for (int i = 0; i < d; ++i) {
+    float alpha, beta;
+    if (!(input >> name >> alpha >> beta) || name != "beta" ||
+        !std::isfinite(alpha) || !std::isfinite(beta) || alpha <= 0 || beta <= 0) {
+      throw runtime_error("--gpu-inverse requires a Beta distribution with two positive, finite shapes at variable " +
+                          to_string(i + 1));
+    }
+    const double a = alpha;
+    const double b = beta;
+    shapes[i] = make_double3(a, b, std::lgamma(a) + std::lgamma(b) - std::lgamma(a + b));
+  }
+  return shapes;
+}
+
 /////////////////////////// Main Loop  ////////////////////////////////////////
 int main(int argc, char const *argv[])
 {
     const auto runStart = ProfileClock::now();
-    if (argc != 9 && argc != 10) {
+    if (argc < 9 || argc > 11) {
       cerr << "Usage: " << argv[0]
-           << " <correlation file> <distributions file> d n seed <output file> runtype inverseflag [--trmm]" << endl;
+           << " <correlation file> <distributions file> d n seed <output file> runtype inverseflag [--trmm] [--gpu-inverse]" << endl;
       return EXIT_FAILURE;
     }
 
@@ -137,17 +161,30 @@ int main(int argc, char const *argv[])
     cerr << error.what() << endl;
     return EXIT_FAILURE;
   }
-  const bool useTrmm = argc == 10 && strcmp(argv[9], "--trmm") == 0;
-  if (argc == 10 && (!useTrmm || runType == SEQUENTIAL)) {
-    cerr << "--trmm is only available for GPU runs" << endl;
+  bool useTrmm = false;
+  bool useGpuInverse = false;
+  for (int i = 9; i < argc; ++i) {
+    if (strcmp(argv[i], "--trmm") == 0 && !useTrmm) {
+      useTrmm = true;
+    } else if (strcmp(argv[i], "--gpu-inverse") == 0 && !useGpuInverse) {
+      useGpuInverse = true;
+    } else {
+      cerr << "Unknown or repeated option: " << argv[i] << endl;
+      return EXIT_FAILURE;
+    }
+  }
+  if (runType == SEQUENTIAL && (useTrmm || useGpuInverse)) {
+    cerr << "--trmm and --gpu-inverse require a GPU run" << endl;
+    return EXIT_FAILURE;
+  }
+  if (useGpuInverse && invTransFlag != RUNINVERSE) {
+    cerr << "--gpu-inverse requires inverseflag=1" << endl;
     return EXIT_FAILURE;
   }
   const int simSize = n * d;
 
   HANDLE_ERROR(cudaMallocManaged(&corrMatrix, corrSize * sizeof(double)));
   HANDLE_ERROR(cudaMallocManaged(&simMatrix, size_t(simSize) * sizeof(double)));
-  HANDLE_ERROR(cudaMallocManaged(&dists.distKey, size_t(d) * sizeof(int)));
-  HANDLE_ERROR(cudaMallocManaged(&dists.params, size_t(d) * sizeof(float*)));
 
                     //Read in correlation matrix 
 ///////////////////////////////////////////////////////////////////////////////
@@ -161,8 +198,6 @@ int main(int argc, char const *argv[])
     cerr << corrFileName << ": " << error.what() << endl;
     cudaFree(corrMatrix);
     cudaFree(simMatrix);
-    cudaFree(dists.distKey);
-    cudaFree(dists.params);
     return EXIT_FAILURE;
   }
 
@@ -179,8 +214,27 @@ int main(int argc, char const *argv[])
   const auto distReadStart = ProfileClock::now();
 
   //read in distributions from file
-  if( !readDistFile( distFileName, &dists, d ) ){
-    cout << endl << "Error opening Distribution file!";
+  vector<double3> betaShapes;
+  if (useGpuInverse) {
+    try {
+      betaShapes = readBetaShapes(distFileName, d);
+    } catch (const exception& error) {
+      cerr << distFileName << ": " << error.what() << endl;
+      cudaFree(corrMatrix);
+      cudaFree(simMatrix);
+      return EXIT_FAILURE;
+    }
+  } else {
+    HANDLE_ERROR(cudaMallocManaged(&dists.distKey, size_t(d) * sizeof(int)));
+    HANDLE_ERROR(cudaMallocManaged(&dists.params, size_t(d) * sizeof(float*)));
+    if (!readDistFile(distFileName, &dists, d)) {
+      cerr << "Error opening distribution file: " << distFileName << endl;
+      cudaFree(corrMatrix);
+      cudaFree(simMatrix);
+      cudaFree(dists.distKey);
+      cudaFree(dists.params);
+      return EXIT_FAILURE;
+    }
   }
 
   //End Timing
@@ -397,7 +451,28 @@ else {
   simMatrix = correlatedMatrix;
 
   double invTime = 0.0;
-  if (invTransFlag == RUNINVERSE) {
+  if (useGpuInverse) {
+    double3* deviceShapes = nullptr;
+    const size_t shapeBytes = betaShapes.size() * sizeof(double3);
+    HANDLE_ERROR(cudaMalloc(&deviceShapes, shapeBytes));
+    HANDLE_ERROR(cudaMemcpy(deviceShapes, betaShapes.data(), shapeBytes, cudaMemcpyHostToDevice));
+    int* deviceFailed = nullptr;
+    HANDLE_ERROR(cudaMalloc(&deviceFailed, sizeof(int)));
+    HANDLE_ERROR(cudaMemset(deviceFailed, 0, sizeof(int)));
+    timer.start();
+    HANDLE_ERROR(launchBetaInverse(simMatrix, deviceShapes, d, simSize, deviceFailed));
+    invTime = timer.stop();
+    int failed;
+    HANDLE_ERROR(cudaMemcpy(&failed, deviceFailed, sizeof(int), cudaMemcpyDeviceToHost));
+    HANDLE_ERROR(cudaFree(deviceFailed));
+    HANDLE_ERROR(cudaFree(deviceShapes));
+    if (failed) {
+      cerr << "GPU Beta inverse did not converge for one or more samples" << endl;
+      cudaFree(corrMatrix);
+      cudaFree(simMatrix);
+      return EXIT_FAILURE;
+    }
+  } else if (invTransFlag == RUNINVERSE) {
     const auto invStart = ProfileClock::now();
     seqInvTransform(simMatrix, dists.distKey, dists.params, d, n);
     invTime = elapsedMs(invStart);
@@ -424,7 +499,8 @@ else {
        << "  " << (useTrmm ? "cublasDtrmm" : "cublasDgemm")
        << " phase (CUDA events): " << multTime << " ms\n";
   if (invTransFlag == RUNINVERSE) {
-    cout << "  Inverse transform (CPU wall): " << invTime << " ms\n";
+    cout << (useGpuInverse ? "  Inverse transform (GPU CUDA events): " : "  Inverse transform (CPU wall): ")
+         << invTime << " ms\n";
   } else {
     cout << "  Inverse transform: skipped\n";
   }
@@ -436,13 +512,13 @@ else {
 ///////////////////////////////////////////////////////////////////////////////
   cudaFree( corrMatrix );
   cudaFree( simMatrix );
-  cudaFree( dists.distKey );
-
-  for( int i = 0; i < d; i++ ){
-     cudaFree( dists.params[i] ); 
-  } 
-
-  cudaFree( dists.params );
+  if (!useGpuInverse) {
+    cudaFree(dists.distKey);
+    for (int i = 0; i < d; ++i) {
+      cudaFree(dists.params[i]);
+    }
+    cudaFree(dists.params);
+  }
 ///////////////////////////////////////////////////////////////////////////////
 
   return 0;

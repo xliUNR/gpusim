@@ -200,6 +200,92 @@ __global__ void testFunc( double* inMat, int cols ){
 }
 
 
+namespace {
+
+__device__ double nonzero(double x) {
+  return fabs(x) < 1e-300 ? copysign(1e-300, x) : x;
+}
+
+// Modified Lentz evaluation of the incomplete-beta continued fraction.
+__device__ double betaFraction(double a, double b, double x) {
+  double c = 1.0;
+  double d = 1.0 / nonzero(1.0 - (a + b) * x / (a + 1.0));
+  double value = d;
+  for (int m = 1; m <= 256; ++m) {
+    const double twice = 2.0 * m;
+    double term = m * (b - m) * x / ((a + twice - 1.0) * (a + twice));
+    d = 1.0 / nonzero(1.0 + term * d);
+    c = nonzero(1.0 + term / c);
+    value *= c * d;
+    term = -(a + m) * (a + b + m) * x / ((a + twice) * (a + twice + 1.0));
+    d = 1.0 / nonzero(1.0 + term * d);
+    c = nonzero(1.0 + term / c);
+    const double change = c * d;
+    value *= change;
+    if (fabs(change - 1.0) <= 2e-14) return value;
+  }
+  return nan("");
+}
+
+__device__ double betaLowerQuantile(double p, double a, double b, double logBeta) {
+  if (p == 0.0) return 0.0;
+  if (b == 1.0) return exp(log(p) / a);
+  if (a == 1.0) return -expm1(log1p(-p) / b);
+
+  double lo = 0.0;
+  double hi = 1.0;
+  const double mean = a / (a + b);
+  double x = fmin(exp((log(p) + log(a) + logBeta) / a), mean);
+  if (x <= 0.0) x = mean;
+  const double split = (a + 1.0) / (a + b + 2.0);
+
+  // Keep Newton steps inside a bracket, and bisect when a step leaves it.
+  for (int step = 0; step < 96; ++step) {
+    const double logX = log(x);
+    const double logComplement = log1p(-x);
+    const double front = exp(a * logX + b * logComplement - logBeta);
+    const double cdf = x < split
+        ? front * betaFraction(a, b, x) / a
+        : 1.0 - front * betaFraction(b, a, 1.0 - x) / b;
+    if (!isfinite(cdf)) return nan("");
+
+    const double residual = cdf - p;
+    if (fabs(residual) <= 2e-13 * p) return x;
+    if (residual < 0.0) lo = x;
+    else hi = x;
+    const double middle = lo + (hi - lo) * 0.5;
+    if (hi - lo <= 2e-15) return middle;
+    const double slope = exp((a - 1.0) * logX + (b - 1.0) * logComplement - logBeta);
+    const double candidate = x - residual / slope;
+    x = candidate > lo && candidate < hi ? candidate : middle;
+  }
+  return nan("");
+}
+
+__global__ void betaInverse(double* samples, const double3* shapes, int d, size_t count,
+                            int* failed) {
+  const size_t stride = size_t(blockDim.x) * gridDim.x;
+  for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += stride) {
+    const auto shape = shapes[i % d];
+    const double z = samples[i];
+    // Evaluate the smaller tail directly and reflect the Beta quantile on the right.
+    const double p = normcdf(-fabs(z));
+    const double value = z > 0.0 ? 1.0 - betaLowerQuantile(p, shape.y, shape.x, shape.z)
+                                 : betaLowerQuantile(p, shape.x, shape.y, shape.z);
+    if (!isfinite(value) || value < 0.0 || value > 1.0) atomicExch(failed, 1);
+    samples[i] = value;
+  }
+}
+
+} // namespace
+
+cudaError_t launchBetaInverse(double* samples, const double3* shapes, int d, size_t count, int* failed) {
+  constexpr int threads = 256;
+  const size_t blocks = (count + threads - 1) / threads;
+  betaInverse<<<blocks < 4096 ? blocks : 4096, threads>>>(samples, shapes, d, count, failed);
+  return cudaGetLastError();
+}
+
 //function for inverse transform
 __global__ void invTransform( double* simData, int* distArrPtr, 
                                               float** paramArr, int d, int n ){
